@@ -93,6 +93,92 @@ The value you supply is whatever you pass — `stateward` fetches nothing. Becau
 carried in the header of block `V+1` (a consensus off-by-one), fetch the header of block `V+1`. Cosmos LCDs serve
 `Header.AppHash` as base64; hex is also accepted.
 
+## Reproducing the cosmoshub-4 census
+
+A full worked example, from a cold snapshot and nothing else — no running node, no chain binary. It reproduces the
+bank-store census `stateward` reports: the balance / reverse-index gap that makes `DenomOwners` under-report holders.
+Shown with the published Docker image, the most common way to run it; for a native binary, drop the `sw` wrapper and call
+`stateward <cmd> --db data/application.db …` directly.
+
+**1. Get a pruned cosmoshub-4 snapshot.** Any public provider works. You only need the application state, so extract
+just `data/application.db` and skip `blockstore.db` / `state.db` / `tx_index.db` — that is most of the size and time.
+Providers serve only their latest snapshot, so use whatever height is current; for example, from Polkachu:
+
+```sh
+curl -sL https://snapshots.polkachu.com/snapshots/cosmos/cosmos_32538722.tar.lz4 \
+  | lz4 -dc | tar -x --wildcards 'data/application.db/*'
+# unsure of the archive layout? peek first: curl -sL <url> | lz4 -dc | tar -t | head
+mkdir -p out   # a writable directory for the census cache
+```
+
+Run the tool through the image — the extracted DB mounted read-only, a writable `out/` for the cache. This wrapper keeps
+each step to just the `stateward` command (`-t` gives the single-line progress bar; drop it if you pipe the output):
+
+```sh
+IMG=ghcr.io/ny4rl4th0t3p/stateward
+sw() { docker run --rm -t --user "$(id -u):$(id -g)" \
+         -v "$PWD/data/application.db":/db:ro -v "$PWD/out":/out "$IMG" "$@"; }
+```
+
+**2. Set the snapshot height `V`.** Polkachu encodes it in the filename (`cosmos_<V>.tar.lz4`); otherwise
+`sw verify --db /db --store bank` prints it (a full walk).
+
+```sh
+V=32538722
+```
+
+**3. Seal it to the validator-signed header of block `V+1`** (state committed at version `V` is carried in the header of
+`V+1`), fetched from any LCD:
+
+```sh
+APPHASH=$(curl -s "https://cosmos-api.polkachu.com/cosmos/base/tendermint/v1beta1/blocks/$((V+1))" | jq -r '.block.header.app_hash')
+sw verify --db /db --expect-app-hash "$APPHASH"   # → HEADER MATCH
+```
+
+**4. Run the census.** One walk verifies the bank store, reports the gap, lists a denom's holders, and writes a reusable
+cache — sealed to the same header:
+
+```sh
+$ sw census --db /db --cache-dir /out --expect-app-hash "$APPHASH" \
+    --denom ibc/04AA0759B8FF54DFEE563C6046050953D77079A7D212AF59E4C80FCBF98247CA
+store: bank  version: 32538722  (59122661 nodes, 29561331 leaves, 2m11s)
+balance entries (0x02):                  15759976
+reverse-index entries (0x03):            13796409
+missing from reverse index:               1963567
+legacy-encoded balances (Coin proto):     1963567
+IDENTITY CHECK: (balances − index entries) == legacy-encoded balances — EXACT MATCH
+```
+
+and, from the same walk, that denom's full holder list — the `amount-string` rows are what `DenomOwners` returns; the
+`coin-proto` rows are the ones it silently drops (each confirmable via `balances/{addr}/by_denom`):
+
+```
+holders of ibc/04AA0759B8FF54DFEE563C6046050953D77079A7D212AF59E4C80FCBF98247CA (9):
+  cosmos1zkdeaqkt48j4k3wgwqjvgz4wflx23jnj8k933c    3000        coin-proto
+  cosmos1zu668p3g4d97gwycvejkutqllug4vpcvqdjtc0    4700000     coin-proto
+  cosmos19p463jhn6he6a7d7pp6pqn932pw7vqneu2kdty    27488000    amount-string
+  cosmos1xpl2sx64ra5san4su0r0hj8z9eh5cf5dmlp576    500000      coin-proto
+  cosmos1x54ltnyg88k0ejmk8ytwrhd3ltm84xehrnlslf    12756       coin-proto
+  cosmos12g3lgc6rx2getny35887sq4gdkvqd8wdvk7wan    152000      amount-string
+  cosmos1d8754xqa9245pctlfcyv8eah468neqznjwmh3v    1000000     coin-proto
+  cosmos1wew52s06l3k3cz4r5ttjjaxya57sv8xk5e6tlu    1000000     coin-proto
+  cosmos17svmv92kwaljn7rxh86f9fwnmnvc0a3ar4mjmh    2000000     coin-proto
+```
+
+The final `RESULT: ANCHORED` line confirms the app hash recomputed from the snapshot equals the header you supplied —
+this data *is* the committed state at `V`. The walk also wrote `out/census.json` + `out/fossils.csv`, so any re-run on
+this snapshot (another `--denom`, a different query) returns instantly from the cache instead of walking again.
+
+**Your numbers will differ from these, and that is expected.** The run above is height 32,538,722; every snapshot is a
+different height, and the legacy population only *shrinks* over time — each time an old balance is touched it re-encodes
+to the Int string and gains its index entry. What reproduces at *every* height is the invariant: **`missing from reverse
+index == legacy-encoded balances`, exactly, to the entry.** A slightly different `missing` count is the fossils being
+worn down, not a discrepancy.
+
+**Runtime:** the full verified walk + census of the bank store (≈59M nodes, ≈15.8M balances) is **~2 minutes at 16
+workers on a laptop** (native SSD; a bank-only `verify` is the same walk). The walk streams with bounded working memory;
+peak footprint is dominated by goleveldb's 256 MiB block cache (set in the reader), not by the size of the store.
+
 ## Exit codes
 
 A tri-state contract, so scripts can distinguish "wrong" from "broke":
