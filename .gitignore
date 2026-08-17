@@ -27,3 +27,6 @@ go.work.sum
 .DS_Store
 *.swp
 *.swo
+
+# Goreleaser
+dist

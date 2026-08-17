@@ -1,0 +1,139 @@
+version: "2"
+
+linters:
+  default: none
+  enable:
+    - bodyclose
+    - copyloopvar
+    - exhaustive
+    - depguard
+    - dogsled
+    - dupl
+    - errcheck
+    - errorlint
+    - funlen
+    - gocheckcompilerdirectives
+    - goconst
+    - gocritic
+    - gocyclo
+    - godox
+    - gosec
+    - govet
+    - intrange
+    - ineffassign
+    - lll
+    - misspell
+    - nakedret
+    - noctx
+    - nolintlint
+    - revive
+    - rowserrcheck
+    - sqlclosecheck
+    - staticcheck
+    - testifylint
+    - unconvert
+    - unparam
+    - unused
+    - whitespace
+    - zerologlint
+
+  settings:
+    depguard:
+      rules:
+        logger:
+          deny:
+            - pkg: "github.com/sirupsen/logrus"
+              desc: Use github.com/rs/zerolog instead.
+            - pkg: "github.com/pkg/errors"
+              desc: Should be replaced by standard lib errors package.
+            - pkg: "github.com/instana/testify"
+              desc: It's a fork of github.com/stretchr/testify.
+    dupl:
+      threshold: 100
+    funlen:
+      lines: -1 # the number of lines (code + empty lines) is not a right metric and leads to code without empty line or one-liner.
+      statements: 50
+    goconst:
+      min-len: 2
+      min-occurrences: 3
+    gocritic:
+      enabled-tags:
+        - diagnostic
+        - experimental
+        - opinionated
+        - performance
+        - style
+      disabled-checks:
+        - dupImport # https://github.com/go-critic/go-critic/issues/845
+        - ifElseChain
+        - octalLiteral
+        - whyNoLint
+        - commentedOutCode # false positive: inline comments describing test state look like code
+        - hugeParam        # domain value types and zerolog.Logger are intentionally passed by value
+        - unnamedResult    # fires on nearly every multi-value decoder/reader helper; pure style, catches no bugs
+    gocyclo:
+      min-complexity: 20
+    godox:
+      keywords:
+        - FIXME
+    govet:
+      enable:
+        - nilness
+    exhaustive:
+      default-signifies-exhaustive: true # a `default` clause counts as handling the remaining enum cases
+    errorlint:
+      asserts: false
+    lll:
+      line-length: 140
+    misspell:
+      locale: US
+    nolintlint:
+      allow-unused: false # report any unused nolint directives
+      require-explanation: true # require an explanation for nolint directives
+      require-specific: true # require nolint directives to be specific about which linter is being skipped
+    revive:
+      rules:
+        - name: indent-error-flow
+        - name: unexported-return
+          disabled: true
+        - name: unused-parameter
+        - name: unused-receiver
+
+  exclusions:
+    presets:
+      - comments
+      - std-error-handling
+      - common-false-positives
+      - legacy
+    rules:
+      - path: (.+)_test\.go
+        linters:
+          - dupl
+          - lll
+          - goconst
+          - gocyclo
+          - unparam
+
+      # G115 (integer overflow on conversion) is intrinsic to the wire/byte and
+      # bech32 bit-manipulation code, where values are masked or range-checked at
+      # the point that matters, and to the test encoders. It produces only noise
+      # there; it stays active everywhere else (size arithmetic in the walk, cmd).
+      - linters: [gosec]
+        text: "G115"
+        path: (istore/(node|proto|tree)\.go|verify/apphash\.go|cmd/stateward/bech32\.go|.*_test\.go)
+
+      - linters: [gosec]
+        text: "(G704: SSRF via taint analysis|G703: Path traversal via taint analysis)"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+  settings:
+    gofmt:
+      rewrite-rules:
+        - pattern: 'interface{}'
+          replacement: 'any'
+    goimports:
+      local-prefixes:
+        - github.com/ny4rl4th0t3p/stateward

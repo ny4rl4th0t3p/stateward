@@ -1,0 +1,91 @@
+# goreleaser configuration for stateward. Two binary variants are built and
+# shipped as separate archives:
+#   - default   goleveldb only (dependency-light, the Cosmos default)
+#   - -pebble   goleveldb + pebbledb (adds pebble's heavier deps)
+# Both are CGO-free (pebble is pure Go) and cross-compiled to the same targets.
+# The binary inside each archive is named `stateward` either way — grab the
+# `-pebble` archive only if you need to read pebbledb snapshots.
+# Build/release: `goreleaser release --clean` on a pushed tag.
+version: 2
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: stateward
+    main: ./cmd/stateward
+    binary: stateward
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      # Stamp the version; main has no version var yet, so this is a no-op until
+      # one is added — kept here so tagging Just Works once it is.
+      - -s -w
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      # No darwin/amd64 build — release targets are linux amd64/arm64 and
+      # darwin arm64 (Apple Silicon).
+      - goos: darwin
+        goarch: amd64
+
+  - id: stateward-pebble
+    main: ./cmd/stateward
+    binary: stateward
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -tags=pebble
+    ldflags:
+      - -s -w
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ignore:
+      - goos: darwin
+        goarch: amd64
+
+archives:
+  - id: stateward
+    ids: [stateward] # default (goleveldb) build only
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - README.md
+      - SECURITY.md
+      - LICENSE
+  - id: stateward-pebble
+    ids: [stateward-pebble] # pebble-enabled build only
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}-pebble_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - README.md
+      - SECURITY.md
+      - LICENSE
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-next"
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

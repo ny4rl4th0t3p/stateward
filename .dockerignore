@@ -1,0 +1,9 @@
+# Keep the build context minimal: only go.mod/go.sum and Go sources are needed.
+.git
+.github
+dist
+*.md
+Dockerfile
+.dockerignore
+.goreleaser.yaml
+/stateward

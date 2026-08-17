@@ -1,0 +1,75 @@
+name: ci
+
+# Runs on pushes to the default branch and on every pull request. The whole
+# suite is snapshot-free: the build-tagged integration test (which needs a
+# multi-GB application.db) never compiles here, while the committed app-hash
+# golden (verify/testdata/apphash_golden.json) still gives real consensus-
+# correctness coverage. See verify/golden_test.go.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Single source of truth for the toolchain version: the `go` line in go.mod.
+          go-version-file: go.mod
+          check-latest: true
+
+      # Build BOTH configurations: the default (goleveldb only, dependency-light)
+      # and the pebble backend behind its build tag.
+      - name: build
+        run: |
+          go build ./...
+          go build -tags pebble ./...
+
+      # gofmt every file, including the build-tagged ones (kv_pebble.go,
+      # integration_test.go) that golangci's default-build run does not compile.
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+
+      # vet the build-tagged files golangci (default build) does not analyze:
+      # the pebble backend and the integration test.
+      - name: vet (build-tagged files)
+        run: go vet -tags pebble,integration ./...
+
+      # -race exercises the parallel subtree walk (verify.recomputeParallel) for
+      # data races. This also runs every fuzz seed corpus as ordinary tests and
+      # the app-hash golden.
+      - name: test
+        run: go test -race ./...
+
+      # A short fuzzing smoke on each decoder — random hostile input on top of
+      # the seed corpus. A discovered crash is written to testdata/fuzz/ and
+      # fails the job.
+      - name: fuzz (smoke)
+        run: |
+          for target in FuzzDecodeCommitInfo FuzzDecodeInt64Value FuzzDecodeLegacyNode FuzzDecodeV1Node; do
+            echo "== fuzzing $target =="
+            go test -run='^$' -fuzz="^${target}$" -fuzztime=20s ./istore/
+          done
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v9
+        with:
+          version: v2.11
