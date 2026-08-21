@@ -28,5 +28,6 @@ go.work.sum
 *.swp
 *.swo
 
-# Goreleaser
+# releases
 dist
+/stateward

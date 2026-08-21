@@ -14,7 +14,7 @@ import (
 
 func init() { registerOpener(GoLevelDB, openGoLevelDB) }
 
-func openGoLevelDB(dir string) (KV, error) {
+func openGoLevelDB(dir string, opts OpenOptions) (KV, error) {
 	// A large block cache matters a lot here: a full-store verification walk
 	// re-reads the hot upper tree nodes constantly, and the goleveldb default
 	// (8 MiB) would re-decompress them endlessly. 256 MiB is a big win on the
@@ -24,15 +24,20 @@ func openGoLevelDB(dir string) (KV, error) {
 	// keeps open at once. A big store has thousands of table files, so this cache
 	// competes for the process's file-descriptor budget; sized too close to
 	// RLIMIT_NOFILE it starves the descriptors the DB itself needs (manifest, log,
-	// lock) and every other fd in the process. We size it adaptively from the
-	// actual soft fd limit (see openFilesCap) instead of hardcoding a number:
-	// generous on a node host (limit commonly raised to tens of thousands) and
-	// safe on a bare VM at the 1024 default, with no host-specific tuning.
+	// lock) and every other fd in the process. By default we size it adaptively
+	// from the soft fd limit (see openFilesCap); a caller can override via
+	// OpenOptions.MaxOpenFiles — set it low on shared/network filesystems where the
+	// adaptive value (tuned to the fd limit, not the filesystem) can be too high
+	// and opens fail with EPERM/EMFILE.
+	maxOpen := opts.MaxOpenFiles
+	if maxOpen <= 0 {
+		maxOpen = openFilesCap()
+	}
 	db, err := leveldb.OpenFile(dir, &opt.Options{
 		ReadOnly:               true,
 		ErrorIfMissing:         true,
 		BlockCacheCapacity:     256 * opt.MiB,
-		OpenFilesCacheCapacity: openFilesCap(),
+		OpenFilesCacheCapacity: maxOpen,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("goleveldb open (locked by a live node?): %w", err)
@@ -56,7 +61,7 @@ func capFromLimit(soft int) int {
 	const (
 		fallback = 512  // used when the soft limit cannot be determined
 		minCap   = 64   // floor: enough for goleveldb to function on tiny limits
-		maxCap   = 8192 // ceiling: diminishing returns beyond this; guards huge/unlimited limits
+		maxCap   = 1024 // ceiling: conservative so the default is safe on shared/network fs (raise with --max-open-files on fast local disks)
 		headroom = 128  // fds reserved for manifest/log/lock, the block cache, stdio, and margin
 	)
 	if soft <= 0 {

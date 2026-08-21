@@ -22,16 +22,18 @@ import (
 
 // censusConfig holds the parsed flags for `stateward census`.
 type censusConfig struct {
-	db, home  string
-	version   int64
-	workers   int
-	expect    string
-	denom     string
-	hrp       string
-	cacheDir  string
-	recompute bool
-	top       int
-	quiet     bool
+	db, home     string
+	version      int64
+	workers      int
+	expect       string
+	denom        string
+	hrp          string
+	cacheDir     string
+	recompute    bool
+	top          int
+	quiet        bool
+	maxOpenFiles int
+	checkSupply  bool
 }
 
 func parseCensusArgs(args []string) censusConfig {
@@ -40,6 +42,7 @@ func parseCensusArgs(args []string) censusConfig {
 	home := fs.String("home", "", "node home; uses <home>/data/application.db")
 	version := fs.Int64("version", 0, "commit version (default: latest)")
 	workers := fs.Int("workers", runtime.NumCPU(), "concurrent verify workers")
+	maxOpen := fs.Int("max-open-files", 0, "cap open table-file descriptors (0 = adaptive); lower on shared/network filesystems")
 	expect := fs.String("expect-app-hash", "", "block Header.AppHash to seal against (hex or base64)")
 	denom := fs.String("denom", "", "list holders of this denom (e.g. an ibc/... hash)")
 	hrp := fs.String("bech32-prefix", "cosmos", "bech32 prefix for address display (hex always shown too)")
@@ -47,10 +50,12 @@ func parseCensusArgs(args []string) censusConfig {
 	recompute := fs.Bool("recompute", false, "ignore any cached result and walk again")
 	top := fs.Int("top", 10, "show up to N denoms in each of the all-fossil / mixed lists")
 	quiet := fs.Bool("quiet", false, "suppress progress output on stderr")
+	checkSupply := fs.Bool("check-supply", false, "verify the bank supply invariant (Σ balances == stored supply); mismatch exits 1")
 	_ = fs.Parse(args)
 	return censusConfig{
 		db: *db, home: *home, version: *version, workers: *workers, expect: *expect,
 		denom: *denom, hrp: *hrp, cacheDir: *cacheDir, recompute: *recompute, top: *top, quiet: *quiet,
+		maxOpenFiles: *maxOpen, checkSupply: *checkSupply,
 	}
 }
 
@@ -66,7 +71,7 @@ func parseCensusArgs(args []string) censusConfig {
 func runCensus(args []string) int {
 	cfg := parseCensusArgs(args)
 
-	kv, backend, path := openKV(cfg.db, cfg.home)
+	kv, backend, path := openKV(cfg.db, cfg.home, cfg.maxOpenFiles)
 	defer kv.Close()
 
 	// Resolve version + bank CommitInfo up front (cheap: a few key lookups, no
@@ -127,6 +132,9 @@ func runCensus(args []string) int {
 	}
 
 	report := census.Merge(accs)
+	if cfg.checkSupply {
+		report.Supply = report.CheckSupply(cfg.top)
+	}
 
 	fmt.Printf("db: %s (%s)\nstore: bank  version: %d  (%d nodes, %d leaves, %s)\n\n",
 		path, backend, res.CommitVersion, res.Stats.Nodes, res.Stats.Leaves, elapsed.Round(time.Millisecond))
@@ -134,7 +142,9 @@ func runCensus(args []string) int {
 	printFreshHolders(cfg.denom, holders, cfg.hrp)
 	maybeWriteCensusCache(cfg, v, committedHex, elapsed, report)
 
-	return finishCensus(appHash, v, cfg.expect, report.Missing == report.Legacy && res.RootMatch, res.RootMatch)
+	supplyMismatch := report.Supply != nil && report.Supply.Mismatch > 0
+	return finishCensus(appHash, v, cfg.expect,
+		report.Missing == report.Legacy && res.RootMatch, res.RootMatch, supplyMismatch)
 }
 
 // printFreshHolders prints the target-denom holders collected during a fresh walk
@@ -205,11 +215,15 @@ func tryCachedCensus(cfg censusConfig, v int64, committedHex string, appHash []b
 		return 0, false
 	}
 	fmt.Printf("db: %s (%s)\ncached: walked %s (%.0fs) — use --recompute to redo\n\n", path, backend, c.CreatedAt, c.ElapsedSec)
+	if cfg.checkSupply && c.Report.Supply == nil {
+		fmt.Println("(cached result predates --check-supply — rerun with --recompute --check-supply to verify supply)")
+	}
 	printReport(&c.Report, cfg.top)
 	if cfg.denom != "" {
 		printCachedHolders(cfg.cacheDir, cfg.denom, &c.Report, cfg.hrp)
 	}
-	return finishCensus(appHash, v, cfg.expect, c.Report.Missing == c.Report.Legacy, true), true
+	supplyMismatch := cfg.checkSupply && c.Report.Supply != nil && c.Report.Supply.Mismatch > 0
+	return finishCensus(appHash, v, cfg.expect, c.Report.Missing == c.Report.Legacy, true, supplyMismatch), true
 }
 
 // openFossilsSink creates the fossils.csv writer under cacheDir (empty cacheDir →
@@ -320,7 +334,8 @@ func printReport(r *census.Report, top int) {
 	fmt.Printf("legacy-encoded balances (Coin proto):%12d\n", r.Legacy)
 	fmt.Printf("modern balances (Int string):        %12d\n", r.Modern)
 	fmt.Printf("unclassified value shapes:           %12d\n", r.RawShape)
-	fmt.Printf("other leaf kinds (supply/metadata/…):%12d\n\n", r.Other)
+	fmt.Printf("other leaf kinds (metadata/params/…):%12d\n", r.Other)
+	fmt.Printf("supply entries (0x00):               %12d\n\n", r.SupplyCount)
 
 	if r.IdentityHolds() {
 		fmt.Println("IDENTITY CHECK: (balances − index entries) == legacy-encoded balances — EXACT MATCH")
@@ -345,6 +360,39 @@ func printReport(r *census.Report, top int) {
 		for _, d := range mixed {
 			fmt.Printf("  %s\n", d)
 		}
+	}
+
+	if r.Supply != nil {
+		printSupply(r.Supply)
+	}
+}
+
+// printSupply prints the bank supply-invariant reconciliation (Σ balances vs stored
+// supply, per denom). Populated only under --check-supply. On a clean run it states
+// the affirmative proof; otherwise it lists the mismatching denoms.
+func printSupply(s *census.SupplyReport) {
+	fmt.Printf("\nSUPPLY INVARIANT (Σ balances vs stored supply, per denom):\n")
+	fmt.Printf("  compared:             %12d\n", s.Compared)
+	fmt.Printf("  match:                %12d\n", s.Match)
+	fmt.Printf("  MISMATCH:             %12d\n", s.Mismatch)
+	if s.SupplyMissing > 0 {
+		fmt.Printf("  supply entry missing: %12d  (denom has balances, no 0x00 entry)\n", s.SupplyMissing)
+	}
+	if s.OrphanSupply > 0 {
+		fmt.Printf("  orphan supply:        %12d  (0x00 entry, no balances)\n", s.OrphanSupply)
+	}
+	if s.RawSupply > 0 {
+		fmt.Printf("  undecodable supply:   %12d\n", s.RawSupply)
+	}
+	for _, m := range s.Mismatches {
+		fmt.Printf("    %s  supply=%s  Σ=%s  delta=%s\n", m.Denom, m.Supply, m.Sum, m.Delta)
+	}
+	switch {
+	case s.Holds():
+		fmt.Printf("  PROVEN: Σ balances == stored supply for all %d denoms.\n", s.Compared)
+	case s.Mismatch == 0:
+		fmt.Printf("  supply matches for all %d compared denoms; %d could not be compared (see above).\n",
+			s.Compared, s.SupplyMissing+s.OrphanSupply+s.RawSupply)
 	}
 }
 
@@ -397,8 +445,9 @@ func printCachedHolders(dir, denom string, r *census.Report, hrp string) {
 // the tri-state exit code. rootMatch is whether the recomputed bank root equaled
 // the committed root; anchored additionally means the missing == legacy identity
 // holds over that verified state (on the cached path, the cache was written only
-// after a verified walk).
-func finishCensus(appHash []byte, commitVersion int64, expect string, anchored, rootMatch bool) int {
+// after a verified walk). supplyMismatch (only set under --check-supply) fails the
+// run when a denom's stored supply disagrees with the summed balances.
+func finishCensus(appHash []byte, commitVersion int64, expect string, anchored, rootMatch, supplyMismatch bool) int {
 	fmt.Println()
 	headerMismatch := headerSeal(appHash, commitVersion, expect)
 	switch {
@@ -407,6 +456,9 @@ func finishCensus(appHash []byte, commitVersion int64, expect string, anchored, 
 		return exitFail
 	case headerMismatch:
 		fmt.Println("RESULT: HEADER MISMATCH — verified against CommitInfo, but not the app hash you supplied")
+		return exitFail
+	case supplyMismatch:
+		fmt.Println("RESULT: SUPPLY MISMATCH — a denom's stored supply != Σ balances (see above)")
 		return exitFail
 	case anchored:
 		fmt.Println("RESULT: ANCHORED — counts verified against the committed bank root; missing == legacy holds exactly")

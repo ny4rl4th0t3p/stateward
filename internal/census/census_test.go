@@ -23,6 +23,11 @@ func coinProto(denom, amount string) []byte {
 	return append(b, amount...)
 }
 
+// supplyKey builds a bank supply key: 0x00 || denom.
+func supplyKey(denom string) []byte {
+	return append([]byte{0x00}, denom...)
+}
+
 func addr20(fill byte) []byte {
 	a := make([]byte, 20)
 	for i := range a {
@@ -55,8 +60,15 @@ func TestClassify(t *testing.T) {
 		e := census.Classify([]byte{0x03, 0x01, 0x02}, []byte{0x00}, 1)
 		assert.Equal(t, census.KindReverseIndex, e.Kind)
 	})
-	t.Run("other (supply/params)", func(t *testing.T) {
-		assert.Equal(t, census.KindOther, census.Classify([]byte{0x00, 'u'}, []byte("9"), 1).Kind)
+	t.Run("supply (0x00)", func(t *testing.T) {
+		e := census.Classify(supplyKey("uatom"), []byte("9"), 1)
+		assert.Equal(t, census.KindSupply, e.Kind)
+		assert.Equal(t, "uatom", e.Denom)
+		assert.Equal(t, "amount-string", e.Shape)
+		assert.Equal(t, "9", e.Amount)
+	})
+	t.Run("other (metadata/params)", func(t *testing.T) {
+		assert.Equal(t, census.KindOther, census.Classify([]byte{0x01, 'u'}, []byte("x"), 1).Kind)
 		assert.Equal(t, census.KindOther, census.Classify([]byte{0x05}, nil, 1).Kind)
 	})
 }
@@ -120,4 +132,69 @@ func TestOnEntryHook(t *testing.T) {
 	_ = acc.Leaf(node(balanceKey(addr20(1), "uatom"), []byte("1"), 1))
 	_ = acc.Leaf(node([]byte{0x03, 0x01}, []byte{0x00}, 1))
 	assert.Equal(t, 2, seen, "OnEntry fires once per classified leaf")
+}
+
+func TestSupplyInvariant(t *testing.T) {
+	t.Run("match / mismatch / missing / orphan across a merge", func(t *testing.T) {
+		leaves := []*istore.Node{
+			// "ok": balances 100 + 50 = 150, supply 150 → match
+			node(balanceKey(addr20(1), "ok"), []byte("100"), 1),
+			node(balanceKey(addr20(2), "ok"), []byte("50"), 1),
+			node(supplyKey("ok"), []byte("150"), 1),
+			// "bad": balance 10, supply 999 → mismatch (delta 989)
+			node(balanceKey(addr20(3), "bad"), []byte("10"), 1),
+			node(supplyKey("bad"), []byte("999"), 1),
+			// "nosup": balance 5, no supply entry → supply-missing
+			node(balanceKey(addr20(4), "nosup"), []byte("5"), 1),
+			// "orphan": supply 7, no balances → orphan
+			node(supplyKey("orphan"), []byte("7"), 1),
+		}
+		s := feed(3, leaves).CheckSupply(0) // 3 workers → sums merge
+		assert.Equal(t, 2, s.Compared)
+		assert.Equal(t, 1, s.Match)
+		assert.Equal(t, 1, s.Mismatch)
+		assert.Equal(t, 1, s.SupplyMissing)
+		assert.Equal(t, 1, s.OrphanSupply)
+		assert.False(t, s.Holds())
+		require.Len(t, s.Mismatches, 1)
+		assert.Equal(t, "bad", s.Mismatches[0].Denom)
+		assert.Equal(t, "999", s.Mismatches[0].Supply)
+		assert.Equal(t, "10", s.Mismatches[0].Sum)
+		assert.Equal(t, "989", s.Mismatches[0].Delta)
+	})
+
+	t.Run("holds when every denom matches", func(t *testing.T) {
+		s := feed(1, []*istore.Node{
+			node(balanceKey(addr20(1), "ok"), []byte("100"), 1),
+			node(supplyKey("ok"), []byte("100"), 1),
+		}).CheckSupply(0)
+		assert.True(t, s.Holds())
+		assert.Equal(t, 1, s.Compared)
+		assert.Equal(t, 1, s.Match)
+	})
+
+	t.Run("sum exceeding uint64 is exact (big.Int, across workers)", func(t *testing.T) {
+		// (2^64 - 1) + 1 == 2^64; would overflow uint64.
+		leaves := []*istore.Node{
+			node(balanceKey(addr20(1), "big"), []byte("18446744073709551615"), 1),
+			node(balanceKey(addr20(2), "big"), []byte("1"), 1),
+			node(supplyKey("big"), []byte("18446744073709551616"), 1),
+		}
+		s := feed(2, leaves).CheckSupply(0)
+		assert.Equal(t, 1, s.Match)
+		assert.Equal(t, 0, s.Mismatch)
+		assert.True(t, s.Holds())
+	})
+
+	t.Run("undecodable supply value is counted raw", func(t *testing.T) {
+		r := feed(1, []*istore.Node{
+			node(balanceKey(addr20(1), "ok"), []byte("5"), 1),
+			node(supplyKey("ok"), []byte{0xff, 0xff}, 1), // not ASCII digits → raw
+		})
+		assert.EqualValues(t, 1, r.SupplyRaw)
+		s := r.CheckSupply(0)
+		assert.Equal(t, 1, s.RawSupply)
+		assert.Equal(t, 1, s.SupplyMissing) // raw supply also leaves the denom uncomparable
+		assert.False(t, s.Holds())
+	})
 }

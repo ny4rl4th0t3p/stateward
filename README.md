@@ -20,7 +20,8 @@ node to check one is slow and needs the matching chain binary.
   `--expect-app-hash`, also against a block header.
 - **`census`** — verify the bank store and report its balance / reverse-index / value-encoding census: per-denom holder
   counts, the modern/legacy encoding split, and reverse-index completeness (i.e. denoms where `DenomOwners`
-  under-reports holders).
+  under-reports holders). With `--check-supply`, it also re-runs x/bank's TotalSupply invariant offline (Σ balances ==
+  stored supply, per denom) — a check production chains disable — and exits non-zero on any mismatch.
 - **`raw`** — emit the verified `(key, value)` entries of a store, the anchored raw slice that makes any downstream
   decoding auditable back to the input boundary.
 
@@ -62,7 +63,7 @@ to `/out`. Add `-t` for the live progress bar.
 
 ```
 stateward verify  --home <dir> [--store bank] [--expect-app-hash <hex|base64>]
-stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>]
+stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>] [--check-supply]
 stateward raw     --home <dir> --store <name> [--prefix <hex>]
 
 common flags:
@@ -70,6 +71,7 @@ common flags:
   --home <dir>          node home; uses <home>/data/application.db
   --version <V>         commit version to read (default: latest)
   --workers <N>         concurrent verify workers (default: NumCPU)
+  --max-open-files <N>  cap open table-file descriptors (0 = adaptive); lower on shared/network FS
   --expect-app-hash <h> compare the recomputed app hash to a header value (hex or base64)
 ```
 

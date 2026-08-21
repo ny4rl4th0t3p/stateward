@@ -21,11 +21,12 @@ func runVerify(args []string) int {
 	store := fs.String("store", "bank", "store name to verify")
 	version := fs.Int64("version", 0, "commit version (default: latest)")
 	workers := fs.Int("workers", runtime.NumCPU(), "concurrent verify workers")
+	maxOpen := fs.Int("max-open-files", 0, "cap open table-file descriptors (0 = adaptive); lower on shared/network filesystems")
 	expect := fs.String("expect-app-hash", "", "block Header.AppHash to seal against (hex or base64)")
 	quiet := fs.Bool("quiet", false, "suppress progress output on stderr")
 	_ = fs.Parse(args)
 
-	kv, backend, path := openKV(*db, *home)
+	kv, backend, path := openKV(*db, *home, *maxOpen)
 	defer kv.Close()
 
 	opts := verify.Options{Workers: *workers}

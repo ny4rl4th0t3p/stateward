@@ -66,7 +66,7 @@ func usage() {
 
 usage:
   stateward verify  --home <dir> [--store bank] [--expect-app-hash <hex|base64>]
-  stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>]
+  stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>] [--check-supply]
   stateward raw     --home <dir> --store <name> [--prefix <hex>]
 
 common flags:
@@ -74,6 +74,7 @@ common flags:
   --home <dir>          node home; uses <home>/data/application.db
   --version <V>         commit version to read (default: latest)
   --workers <N>         concurrent verify workers (default: NumCPU)
+  --max-open-files <N>  cap open table-file descriptors (0 = adaptive); lower on shared/network FS
   --expect-app-hash <h> verify the app hash against a block header value (hex or base64)
 
 exit codes: 0 verified · 1 FAIL (mismatch) · 2 ERROR
@@ -89,12 +90,12 @@ func dief(format string, args ...any) {
 
 // openKV resolves the DB path from --db/--home and opens it read-only, or dies.
 // Returns the KV, the detected backend, and the resolved path (for reporting).
-func openKV(db, home string) (istore.KV, istore.Backend, string) {
+func openKV(db, home string, maxOpenFiles int) (istore.KV, istore.Backend, string) {
 	path, err := istore.ResolveDBPath(db, home)
 	if err != nil {
 		dief("%v", err)
 	}
-	kv, backend, err := istore.Open(path)
+	kv, backend, err := istore.OpenWith(path, istore.OpenOptions{MaxOpenFiles: maxOpenFiles})
 	if err != nil {
 		dief("%v", err)
 	}

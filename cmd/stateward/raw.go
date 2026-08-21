@@ -23,6 +23,7 @@ type rawConfig struct {
 	workers         int
 	expect          string
 	quiet           bool
+	maxOpenFiles    int
 }
 
 func parseRawArgs(args []string) rawConfig {
@@ -33,6 +34,7 @@ func parseRawArgs(args []string) rawConfig {
 	prefixHex := fs.String("prefix", "", "only emit leaf keys with this hex prefix (default: all)")
 	version := fs.Int64("version", 0, "commit version (default: latest)")
 	workers := fs.Int("workers", runtime.NumCPU(), "concurrent verify workers")
+	maxOpen := fs.Int("max-open-files", 0, "cap open table-file descriptors (0 = adaptive); lower on shared/network filesystems")
 	expect := fs.String("expect-app-hash", "", "block Header.AppHash to seal against (hex or base64)")
 	quiet := fs.Bool("quiet", false, "suppress progress output on stderr")
 	_ = fs.Parse(args)
@@ -50,6 +52,7 @@ func parseRawArgs(args []string) rawConfig {
 	return rawConfig{
 		db: *db, home: *home, store: *store, prefix: prefix,
 		version: *version, workers: *workers, expect: *expect, quiet: *quiet,
+		maxOpenFiles: *maxOpen,
 	}
 }
 
@@ -70,7 +73,7 @@ func parseRawArgs(args []string) rawConfig {
 func runRaw(args []string) int {
 	cfg := parseRawArgs(args)
 
-	kv, backend, path := openKV(cfg.db, cfg.home)
+	kv, backend, path := openKV(cfg.db, cfg.home, cfg.maxOpenFiles)
 	defer kv.Close()
 
 	// CSV to stdout; header first. Emission is serialized by a mutex so it is

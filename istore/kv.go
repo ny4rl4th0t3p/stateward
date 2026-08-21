@@ -121,24 +121,44 @@ func DetectBackend(dir string) (Backend, error) {
 	return Unknown, fmt.Errorf("no known DB fingerprint in %s", dir)
 }
 
+// OpenOptions tunes how a backend is opened. The zero value is the default
+// (adaptive fd-cache sizing). Fields are additive — new options will not break
+// callers.
+type OpenOptions struct {
+	// MaxOpenFiles caps how many table-file descriptors the backend keeps open at
+	// once (goleveldb's OpenFilesCacheCapacity; pebble's MaxOpenFiles). 0 sizes it
+	// adaptively from the process's RLIMIT_NOFILE (see openFilesCap). Set it low on
+	// shared or network filesystems that cannot sustain many concurrent open
+	// handles (where the adaptive value, tuned to the fd limit rather than the
+	// filesystem, can be too high and opens fail with EPERM/EMFILE).
+	MaxOpenFiles int
+}
+
 // openers maps a backend to its read-only open function. Backends register here
 // from build-tagged files via registerOpener in an init(): goleveldb always,
 // pebble only under `-tags pebble`. A backend with no registered opener (because
 // this build excludes it, or because it is unsupported like rocksdb) makes Open
 // return a helpful error.
-var openers = map[Backend]func(dir string) (KV, error){}
+var openers = map[Backend]func(dir string, opts OpenOptions) (KV, error){}
 
-func registerOpener(b Backend, open func(dir string) (KV, error)) {
+func registerOpener(b Backend, open func(dir string, opts OpenOptions) (KV, error)) {
 	openers[b] = open
 }
 
-// Open opens the application.db strictly read-only and returns a KV over it.
+// Open opens the application.db strictly read-only with default options. Use
+// OpenWith to pass OpenOptions (e.g. a MaxOpenFiles cap for shared filesystems).
+func Open(dir string) (KV, Backend, error) {
+	return OpenWith(dir, OpenOptions{})
+}
+
+// OpenWith opens the application.db strictly read-only with explicit options and
+// returns a KV over it.
 //
 // Read-only is a hard requirement: stateward inspects a snapshot without
 // mutating it, and read-only open also fails cleanly (rather than racing) if a
 // live node holds the DB lock. Unsupported or not-compiled-in backends return an
 // actionable error, never a partial read.
-func Open(dir string) (KV, Backend, error) {
+func OpenWith(dir string, opts OpenOptions) (KV, Backend, error) {
 	backend, err := DetectBackend(dir)
 	if err != nil {
 		return nil, backend, err
@@ -155,7 +175,7 @@ func Open(dir string) (KV, Backend, error) {
 			return nil, backend, fmt.Errorf("backend %q is not supported by this build", backend)
 		}
 	}
-	kv, err := open(dir)
+	kv, err := open(dir, opts)
 	return kv, backend, err
 }
 

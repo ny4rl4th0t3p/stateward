@@ -17,10 +17,14 @@ import (
 
 func init() { registerOpener(PebbleDB, openPebble) }
 
-func openPebble(dir string) (KV, error) {
+func openPebble(dir string, opts OpenOptions) (KV, error) {
 	// Same reasoning as goleveldb: a 256 MiB block cache for the long walk.
 	cache := pebble.NewCache(256 << 20)
-	db, err := pebble.Open(dir, &pebble.Options{ReadOnly: true, Cache: cache})
+	popts := &pebble.Options{ReadOnly: true, Cache: cache}
+	if opts.MaxOpenFiles > 0 { // cap open handles on shared/network filesystems; 0 = pebble default
+		popts.MaxOpenFiles = opts.MaxOpenFiles
+	}
+	db, err := pebble.Open(dir, popts)
 	if err != nil {
 		cache.Unref()
 		return nil, fmt.Errorf("pebble open (locked by a live node?): %w", err)

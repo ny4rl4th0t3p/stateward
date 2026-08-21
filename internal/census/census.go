@@ -18,7 +18,7 @@
 //
 //	0x02 ‖ len(addr) ‖ addr ‖ denom   →  an account's balance of one denom
 //	0x03 ‖ denom ‖ len(addr) ‖ addr   →  the denom→address reverse index entry
-//	0x00 ‖ denom                      →  supply     (counted as "other")
+//	0x00 ‖ denom                      →  the denom's total supply
 //	0x01 ‖ denom                      →  metadata   (counted as "other")
 //	0x04 / 0x05 / …                   →  send-enabled / params / … ("other")
 //
@@ -34,10 +34,16 @@
 // balances − indexEntries equals the legacy-encoded balance count, and a
 // DenomOwners query (which reads that index) under-reports holders for the
 // affected denoms.
+//
+// A second relationship, optional (see CheckSupply): comparing each denom's stored
+// supply (0x00) against the sum of its account balances (0x02) re-runs x/bank's own
+// TotalSupply invariant — a check production chains disable — offline over the
+// verified walk, so any mismatch is a real consensus-state discrepancy.
 package census
 
 import (
 	"fmt"
+	"math/big"
 	"sort"
 
 	"github.com/ny4rl4th0t3p/stateward/istore"
@@ -49,7 +55,8 @@ type Kind int
 const (
 	KindBalance      Kind = iota // 0x02
 	KindReverseIndex             // 0x03
-	KindOther                    // supply / metadata / params / send-enabled / unknown
+	KindSupply                   // 0x00
+	KindOther                    // metadata / params / send-enabled / unknown
 )
 
 // Value-encoding shapes recorded in Entry.Shape. Consumers compare against these
@@ -79,6 +86,12 @@ type Entry struct {
 type DenomStat struct {
 	Total  int64
 	Legacy int64
+
+	// Sum and Supply back the supply-invariant check (Σ balances vs stored supply).
+	// In-memory only (json:"-"): the per-denom big.Ints are transient accumulation;
+	// only the SupplyReport summary is reported and cached.
+	Sum    *big.Int `json:"-"` // Σ of this denom's balance amounts (nil until first add)
+	Supply *big.Int `json:"-"` // stored supply from the 0x00 entry (nil if none/undecodable)
 }
 
 // Config configures an Accumulator. OnEntry, if set, is invoked for every
@@ -103,6 +116,8 @@ type Accumulator struct {
 	Modern       int64
 	RawShape     int64
 	Other        int64
+	SupplyCount  int64 // 0x00 supply entries seen
+	SupplyRaw    int64 // 0x00 entries whose value could not be decoded
 
 	Denoms map[string]*DenomStat
 
@@ -126,23 +141,20 @@ func (a *Accumulator) Leaf(n *istore.Node) error {
 	switch e.Kind {
 	case KindBalance:
 		a.Balances++
-		if ds := a.Denoms[e.Denom]; ds != nil {
-			ds.Total++
-			if e.Shape == ShapeCoinProto {
-				ds.Legacy++
+		ds := a.denom(e.Denom)
+		ds.Total++
+		if amt, ok := parseAmount(e.Amount); ok {
+			if ds.Sum == nil {
+				ds.Sum = new(big.Int)
 			}
-		} else {
-			legacy := int64(0)
-			if e.Shape == ShapeCoinProto {
-				legacy = 1
-			}
-			a.Denoms[e.Denom] = &DenomStat{Total: 1, Legacy: legacy}
+			ds.Sum.Add(ds.Sum, amt)
 		}
 		switch e.Shape {
 		case ShapeAmountString:
 			a.Modern++
 		case ShapeCoinProto:
 			a.Legacy++
+			ds.Legacy++
 			if a.LegacyMinHeight == 0 || e.Height < a.LegacyMinHeight {
 				a.LegacyMinHeight = e.Height
 			}
@@ -154,6 +166,13 @@ func (a *Accumulator) Leaf(n *istore.Node) error {
 		}
 	case KindReverseIndex:
 		a.ReverseIndex++
+	case KindSupply:
+		a.SupplyCount++
+		if amt, ok := parseAmount(e.Amount); ok {
+			a.denom(e.Denom).Supply = amt
+		} else {
+			a.SupplyRaw++
+		}
 	default:
 		a.Other++
 	}
@@ -161,6 +180,26 @@ func (a *Accumulator) Leaf(n *istore.Node) error {
 		return a.cfg.OnEntry(e)
 	}
 	return nil
+}
+
+// denom returns the DenomStat for d, creating it on first use. A supply-only denom
+// (a 0x00 entry with no 0x02 balances) gets a DenomStat with Total == 0.
+func (a *Accumulator) denom(d string) *DenomStat {
+	ds := a.Denoms[d]
+	if ds == nil {
+		ds = &DenomStat{}
+		a.Denoms[d] = ds
+	}
+	return ds
+}
+
+// parseAmount parses a base-10 amount (empty/invalid → ok=false). Chain amounts
+// exceed uint64, so it returns a *big.Int.
+func parseAmount(s string) (*big.Int, bool) {
+	if s == "" {
+		return nil, false
+	}
+	return new(big.Int).SetString(s, 10)
 }
 
 // Classify inspects a bank leaf's key and value and returns a typed Entry. It
@@ -199,7 +238,16 @@ func Classify(key, value []byte, height int64) Entry {
 		return e
 	case 0x03: // denom→address reverse index entry (we only count these)
 		return Entry{Kind: KindReverseIndex, Height: height}
-	default: // supply / metadata / params / send-enabled / unknown
+	case 0x00: // supply: 0x00 ‖ denom → amount (Int decimal string, like a modern balance value)
+		e := Entry{Kind: KindSupply, Denom: string(key[1:]), Height: height}
+		if isASCIIDigits(value) {
+			e.Shape = ShapeAmountString
+			e.Amount = string(value)
+		} else {
+			e.Shape = ShapeRaw
+		}
+		return e
+	default: // metadata / params / send-enabled / unknown
 		return Entry{Kind: KindOther, Height: height}
 	}
 }
@@ -250,11 +298,17 @@ type Report struct {
 	Modern       int64
 	RawShape     int64
 	Other        int64
+	SupplyCount  int64
+	SupplyRaw    int64
 
 	Denoms map[string]*DenomStat
 
 	LegacyMinHeight int64
 	LegacyMaxHeight int64
+
+	// Supply is the supply-invariant reconciliation, populated only when the caller
+	// runs CheckSupply (i.e. `census --check-supply`); nil otherwise.
+	Supply *SupplyReport `json:",omitempty"`
 }
 
 // IdentityHolds reports whether (Balances − ReverseIndex) == Legacy — the exact
@@ -277,6 +331,8 @@ func Merge(accs []*Accumulator) *Report {
 		r.Modern += a.Modern
 		r.RawShape += a.RawShape
 		r.Other += a.Other
+		r.SupplyCount += a.SupplyCount
+		r.SupplyRaw += a.SupplyRaw
 		for d, s := range a.Denoms {
 			ds := r.Denoms[d]
 			if ds == nil {
@@ -285,6 +341,15 @@ func Merge(accs []*Accumulator) *Report {
 			}
 			ds.Total += s.Total
 			ds.Legacy += s.Legacy
+			if s.Sum != nil {
+				if ds.Sum == nil {
+					ds.Sum = new(big.Int)
+				}
+				ds.Sum.Add(ds.Sum, s.Sum)
+			}
+			if s.Supply != nil {
+				ds.Supply = s.Supply // one 0x00 leaf per denom → set by the single worker that saw it
+			}
 		}
 		if a.LegacyMinHeight > 0 && (r.LegacyMinHeight == 0 || a.LegacyMinHeight < r.LegacyMinHeight) {
 			r.LegacyMinHeight = a.LegacyMinHeight
@@ -347,4 +412,89 @@ func sortByLegacyDesc(ds []DenomCount) {
 		}
 		return ds[i].Denom < ds[j].Denom
 	})
+}
+
+// SupplyReport is the bank supply-invariant reconciliation: per denom, the stored
+// supply (0x00) versus the summed account balances (0x02). It re-runs x/bank's own
+// TotalSupply invariant offline over the verified walk — a check production chains
+// disable — so a mismatch is a real consensus-state discrepancy, not a read artifact.
+type SupplyReport struct {
+	Compared      int              // denoms with both a decoded supply and balances
+	Match         int              // supply == Σ balances
+	Mismatch      int              // supply != Σ balances
+	SupplyMissing int              // has balances, but no decoded 0x00 supply entry
+	OrphanSupply  int              // has a 0x00 supply entry, but no balances
+	RawSupply     int              // 0x00 entries whose value could not be decoded (store-wide)
+	Mismatches    []SupplyMismatch // the mismatching denoms, largest |delta| first
+}
+
+// SupplyMismatch is one denom whose stored supply disagrees with the summed
+// balances. Amounts are decimal strings (exact — chain amounts exceed uint64).
+type SupplyMismatch struct {
+	Denom  string
+	Supply string
+	Sum    string
+	Delta  string // Supply − Σ balances, signed
+}
+
+// Holds reports the affirmative proof: the supply invariant held for every denom —
+// no mismatches, and nothing left uncomparable (no supply-missing, orphan, or raw).
+// True means Σ balances == stored supply for all denoms, over state whose root was
+// recomputed and (optionally) sealed to a signed header.
+func (s *SupplyReport) Holds() bool {
+	return s.Mismatch == 0 && s.SupplyMissing == 0 && s.OrphanSupply == 0 && s.RawSupply == 0
+}
+
+// CheckSupply reconciles stored supply against summed balances for every denom and
+// returns the SupplyReport. topN limits the retained mismatch list (<= 0 = no limit).
+// A denom with a raw-shape balance would leave its Sum understated; RawShape is
+// reported by the caller alongside, and is 0 on the datasets observed so far.
+func (r *Report) CheckSupply(topN int) *SupplyReport {
+	sr := &SupplyReport{RawSupply: int(r.SupplyRaw)}
+	for d, s := range r.Denoms {
+		switch {
+		case s.Total > 0 && s.Supply == nil:
+			sr.SupplyMissing++
+		case s.Total == 0 && s.Supply != nil:
+			sr.OrphanSupply++
+		case s.Total > 0 && s.Supply != nil:
+			sr.Compared++
+			sum := s.Sum
+			if sum == nil {
+				sum = new(big.Int)
+			}
+			if sum.Cmp(s.Supply) == 0 {
+				sr.Match++
+			} else {
+				sr.Mismatch++
+				sr.Mismatches = append(sr.Mismatches, SupplyMismatch{
+					Denom:  d,
+					Supply: s.Supply.String(),
+					Sum:    sum.String(),
+					Delta:  new(big.Int).Sub(s.Supply, sum).String(),
+				})
+			}
+		}
+	}
+	sort.Slice(sr.Mismatches, func(i, j int) bool {
+		ai, aj := absInt(sr.Mismatches[i].Delta), absInt(sr.Mismatches[j].Delta)
+		if c := ai.Cmp(aj); c != 0 {
+			return c > 0
+		}
+		return sr.Mismatches[i].Denom < sr.Mismatches[j].Denom
+	})
+	if topN > 0 && len(sr.Mismatches) > topN {
+		sr.Mismatches = sr.Mismatches[:topN]
+	}
+	return sr
+}
+
+// absInt parses a signed decimal string and returns its absolute value; an
+// unparseable string yields 0 (only used to order the mismatch list).
+func absInt(s string) *big.Int {
+	n, ok := new(big.Int).SetString(s, 10)
+	if !ok {
+		return new(big.Int)
+	}
+	return n.Abs(n)
 }
