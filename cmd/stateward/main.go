@@ -67,7 +67,7 @@ func usage() {
 usage:
   stateward verify  --home <dir> [--store bank] [--expect-app-hash <hex|base64>]
   stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>] [--check-supply]
-  stateward raw     --home <dir> --store <name> [--prefix <hex>]
+  stateward raw     --home <dir> --store <name> [--prefix <hex>] [--with-version]
 
 common flags:
   --db <dir>            path to application.db (or use --home)

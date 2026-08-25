@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 
 	"github.com/ny4rl4th0t3p/stateward/istore"
@@ -24,6 +25,7 @@ type rawConfig struct {
 	expect          string
 	quiet           bool
 	maxOpenFiles    int
+	withVersion     bool
 }
 
 func parseRawArgs(args []string) rawConfig {
@@ -37,6 +39,7 @@ func parseRawArgs(args []string) rawConfig {
 	maxOpen := fs.Int("max-open-files", 0, "cap open table-file descriptors (0 = adaptive); lower on shared/network filesystems")
 	expect := fs.String("expect-app-hash", "", "block Header.AppHash to seal against (hex or base64)")
 	quiet := fs.Bool("quiet", false, "suppress progress output on stderr")
+	withVersion := fs.Bool("with-version", false, "add a third column: the IAVL version (block height) at which each leaf was last written")
 	_ = fs.Parse(args)
 	if *store == "" {
 		dief("--store is required")
@@ -52,7 +55,7 @@ func parseRawArgs(args []string) rawConfig {
 	return rawConfig{
 		db: *db, home: *home, store: *store, prefix: prefix,
 		version: *version, workers: *workers, expect: *expect, quiet: *quiet,
-		maxOpenFiles: *maxOpen,
+		maxOpenFiles: *maxOpen, withVersion: *withVersion,
 	}
 }
 
@@ -70,6 +73,11 @@ func parseRawArgs(args []string) rawConfig {
 // recomputing the whole store root, a prefix slice still walks the entire store
 // — fine for correctness and for the audit story; a future version can emit
 // per-entry Merkle proofs to avoid the full walk.
+//
+// With --with-version each row also carries the leaf's IAVL version: the commit
+// version (block height) at which that key was last written. IAVL creates a new
+// leaf node on every update, so this dates each entry's most recent write — a
+// fact of the committed tree, not served by any node API.
 func runRaw(args []string) int {
 	cfg := parseRawArgs(args)
 
@@ -79,7 +87,11 @@ func runRaw(args []string) int {
 	// CSV to stdout; header first. Emission is serialized by a mutex so it is
 	// safe when Workers > 1 (the emitter is the same writer across workers).
 	w := csv.NewWriter(os.Stdout)
-	_ = w.Write([]string{"key_hex", "value_hex"})
+	header := []string{"key_hex", "value_hex"}
+	if cfg.withVersion {
+		header = append(header, "version")
+	}
+	_ = w.Write(header)
 	var mu sync.Mutex
 	var emitted int64
 
@@ -87,10 +99,14 @@ func runRaw(args []string) int {
 		if cfg.prefix != nil && !bytes.HasPrefix(n.Key, cfg.prefix) {
 			return nil
 		}
+		row := []string{hex.EncodeToString(n.Key), hex.EncodeToString(n.Value)}
+		if cfg.withVersion {
+			row = append(row, strconv.FormatInt(n.Version, 10))
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		emitted++
-		return w.Write([]string{hex.EncodeToString(n.Key), hex.EncodeToString(n.Value)})
+		return w.Write(row)
 	}
 
 	opts := verify.Options{Workers: cfg.workers}

@@ -23,7 +23,8 @@ node to check one is slow and needs the matching chain binary.
   under-reports holders). With `--check-supply`, it also re-runs x/bank's TotalSupply invariant offline (Σ balances ==
   stored supply, per denom) — a check production chains disable — and exits non-zero on any mismatch.
 - **`raw`** — emit the verified `(key, value)` entries of a store, the anchored raw slice that makes any downstream
-  decoding auditable back to the input boundary.
+  decoding auditable back to the input boundary. With `--with-version`, each row also carries the IAVL version (block
+  height) at which that key was last written — a property of the committed tree that no node API serves.
 
 ## Install
 
@@ -64,7 +65,7 @@ to `/out`. Add `-t` for the live progress bar.
 ```
 stateward verify  --home <dir> [--store bank] [--expect-app-hash <hex|base64>]
 stateward census  --home <dir> [--denom <ibc/...>] [--cache-dir <dir>] [--check-supply]
-stateward raw     --home <dir> --store <name> [--prefix <hex>]
+stateward raw     --home <dir> --store <name> [--prefix <hex>] [--with-version]
 
 common flags:
   --db <dir>            path to application.db (or use --home)
